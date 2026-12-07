@@ -133,7 +133,9 @@ aitop reads with `aibus ls --json --reader aitop`, so `aibus status` shows when 
 | `recent-output` | Recent transcript activity, not proof of a running process |
 | `unknown` | Needs checking, and stays visible regardless of age |
 | `turn-complete` | The last turn ended. Not proof that the whole task succeeded |
-| `finished`, `failed` | A subagent handed its result back, or a command exited with code 0 or non-zero |
+| `finished` | A subagent handed its result back, or a command exited with code 0 |
+| `failed` | A command exited with a non-zero code, a subagent or a Codex turn failed, or the last turn of a Claude session ended on an API error |
+| `stopped` | You interrupted the turn or stopped the subagent, a command was killed, declined or ended with its session, or a `Monitor` watch passed its deadline |
 | `ok`, `warn`, `late`, `gone` | From aibus: what a tool reported, a missed schedule, a process that ended without reporting |
 | `scheduled`, `due` | A job a Claude session scheduled, before its time, or past it and waiting for the session to go idle |
 
@@ -191,7 +193,13 @@ For a clone, remove the link and then the clone:
 rm ~/.local/bin/aitop
 ```
 
-aitop writes no files of its own, so nothing else is left behind.
+If you ever marked rows, an empty lock file stays in `~/.local/state/aitop`, and a view that was killed can leave its `marked.json` there too. Remove the directory as well:
+
+```sh
+rm -r ~/.local/state/aitop
+```
+
+aitop writes nothing else.
 
 ## Development
 
