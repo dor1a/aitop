@@ -1656,6 +1656,28 @@ def fit(text, width, align='<'):
     return pad + text if align == '>' else text + pad
 
 
+def slide(segments, shift, width):
+    """A line of (text, style) segments moved shift columns to the left, then cut or padded to width."""
+    moved = []
+    for text, style in segments:
+        cut = used = 0
+        while cut < len(text) and shift > 0 and (used < shift or unicodedata.combining(text[cut])):
+            used += cell_width(text[cut])
+            cut += 1
+        # A wide character cut in half leaves a blank, so the lines stay in step.
+        moved.append((' ' * max(0, used - shift if cut else 0) + text[cut:], style))
+        shift = max(0, shift - used)
+    left, out = width, []
+    more = sum(cell_width(text) for text, _ in moved) > width
+    for text, style in moved:
+        if more and cell_width(text) >= left:
+            # Something is cut here or right after it.
+            return out + [(fit(text + ' ' * left, left) if cell_width(text) == left else fit(text, left), style)]
+        out.append((text, style))
+        left -= cell_width(text)
+    return out + [(' ' * left, '')]
+
+
 def tui_key(r):
     return r['ai'], r['kind'], r['id']
 
@@ -1701,19 +1723,26 @@ def tui_last(r, now):
     return '' if age is None else 'now' if age < 2 else f'{duration(age)} ago'
 
 
+# How much of NOW and a title there is to scroll through.
+SCROLL_TEXT = 1000
+# The cells before the state icon, for the selection arrow and the mark. They do not scroll.
+LEAD = 2
+
+
 def tui_cells(r, now):
     code = r.get('exit_code')
     return {
         'state': r['state'] + (f'({code})' if code is not None else ''),
-        'now': clean(r.get('last_line') or '', 300),
+        'now': clean(r.get('last_line') or '', SCROLL_TEXT),
         'uptime': duration(r['uptime']) if r.get('uptime') is not None else '',
         'idle': tui_last(r, now),
         'ai': r['ai'],
-        'title': clean(r['title'], 300),
+        'title': clean(r['title'], SCROLL_TEXT),
     }
 
 
-def tui_row(r, now, cols, selected, marked=False):
+def tui_row(r, now, cols, selected, marked=False, full=False):
+    """One row's segments. With full, NOW and the title are not cut to their columns."""
     icon, style = TUI_ICONS.get(r['state'], ('·', 'dim'))
     cells = tui_cells(r, now)
     # The selection arrow and the mark share the two cells before the state icon; the
@@ -1722,6 +1751,8 @@ def tui_row(r, now, cols, selected, marked=False):
     second = ('*', 'mark') if selected and marked else (' ', '')
     segments = [first, second, (icon + ' ', style)]
     for name, _, width, align in cols:
+        if full and name in ('now', 'title'):
+            width = max(width, cell_width(cells[name]))
         text = fit(cells[name], width, align)
         # A marked row's text takes the mark color; the state keeps its own.
         segments.append((text, style if name == 'state' else 'mark' if marked
@@ -1897,6 +1928,14 @@ def tui_screen(rows, warnings, now, view, width, height):
     marked &= {tui_key(r) for r in rows}
     both = view['ai'] == 'both' and len({r['ai'] for r in shown}) > 1
     cols = tui_columns(width, both)
+    # Left and right move every row and the header together. Once moved, NOW and the title are
+    # written out in full, so the end of the longest row can be reached.
+    full = {tui_key(r): tui_row(r, now, cols, tui_key(r) == view['selected'], tui_key(r) in marked, True) for r in shown}
+    view['over'] = max([0] + [sum(cell_width(text) for text, _ in segments) - width for segments in full.values()])
+    # Half a screen, but not past where the unmoved row cuts NOW: the words there would never show.
+    widths = {name: w for name, _, w, _ in cols}
+    view['step'] = max(1, min(width // 2, LEAD + widths['state'] + 2 + widths['now'] - 3))
+    shift = min(view.setdefault('shift', 0), view['over'])
     scope = {'both': 'claude+codex', 'claude': 'claude', 'codex': 'codex'}[view['ai']]
     flags = ([scope, 'all projects'] + (['showing hidden'] if view['show_all'] else [])
              + ([f"kind {view['kind']}"] if view['kind'] else [])
@@ -1906,7 +1945,10 @@ def tui_screen(rows, warnings, now, view, width, height):
     # Every column is left aligned, and STATE starts over the state icon.
     header = '  ' + '  '.join(fit(label, w + 2 if name == 'state' else w, align)
                               for name, label, w, align in cols)
-    top.append(([(fit(header, width), 'head')], False, None))
+    if shift:
+        top.append(([('‹ ', 'head')] + slide([(header[LEAD:], 'head')], shift, width - LEAD), False, None))
+    else:
+        top.append(([(fit(header, width), 'head')], False, None))
 
     body, mark = [], None
     groups = tui_groups(shown)
@@ -1919,7 +1961,10 @@ def tui_screen(rows, warnings, now, view, width, height):
         for r in group:
             lit = tui_key(r) == view['selected']
             mark = len(body) if lit else mark
-            body.append((tui_row(r, now, cols, lit, tui_key(r) in marked), lit, tui_key(r)))
+            line = full[tui_key(r)]
+            line = (line[:LEAD] + slide(line[LEAD:], shift, width - LEAD) if shift
+                    else tui_row(r, now, cols, lit, tui_key(r) in marked))
+            body.append((line, lit, tui_key(r)))
     if not body:
         body.append(([(fit('  Nothing to show. Press l to include hidden records.', width), 'meta')], False, None))
 
@@ -1937,10 +1982,11 @@ def tui_screen(rows, warnings, now, view, width, height):
     if view['typing'] is not None:
         hint = f' /{view["typing"]}▏  Enter apply │ Esc cancel'
     else:
-        hints = (['↑↓ move', '⏎ details', 'space mark', toggle, 'a AI', '/ search']
+        hints = (['↑↓ move', '⏎ details'] + (['←→ scroll'] if view['over'] else [])
+                 + ['space mark', toggle, 'a AI', '/ search']
                  + (['Esc clear search'] if view['query'] else ['Esc clear marks'] if marked else []) + ['q quit'])
         # On a narrow pane the hints give way, least needed first, so l and its count stay.
-        for old, new in [('/ search', None), ('a AI', None), ('space mark', None), ('⏎ details', None),
+        for old, new in [('/ search', None), ('a AI', None), ('space mark', None), ('←→ scroll', None), ('⏎ details', None),
                          ('Esc clear search', None), ('Esc clear marks', None), ('↑↓ move', None), ('q quit', None)]:
             if cell_width(' ' + KEY_SEP.join(hints)) <= width - cell_width(count):
                 break
@@ -1989,8 +2035,8 @@ def clip(segments, width):
 def tui_handle(view, key, rows):
     """Apply one key and return 'quit' to leave.
 
-    A key is a character (' ' marks or unmarks the selected row), 'up', 'down', 'pgup',
-    'pgdn', 'home', 'end', 'enter', 'esc', 'backspace', or a mouse
+    A key is a character (' ' marks or unmarks the selected row), 'up', 'down', 'left',
+    'right', 'pgup', 'pgdn', 'home', 'end', 'enter', 'esc', 'backspace', or a mouse
     event: ('click', row key) or ('double', row key), with None off the rows.
     """
     if isinstance(key, tuple):
@@ -2023,6 +2069,14 @@ def tui_handle(view, key, rows):
             i = keys.index(view['selected']) if view['selected'] in keys else 0
             i = 0 if key == 'home' else len(keys) - 1 if key == 'end' else i + moves[key]
             view['selected'] = keys[max(0, min(len(keys) - 1, i))]
+    elif key in ('left', 'right'):
+        # Half a screen at a time, so the words around the cut stay in view. The end of the
+        # longest row is looked at only here: NOW changes every second, and a shorter one
+        # must not take the shift back.
+        over, step = view.get('over', 0), view.get('step', 10)
+        if over:
+            shift = min(view.get('shift', 0), over) + (step if key == 'right' else -step)
+            view['shift'] = max(0, min(shift, over))
     elif key == 'enter':
         view['detail'] = not view['detail']
     elif key == ' ':
@@ -2123,7 +2177,8 @@ def run_tui(view, project):
                 curses.init_pair(pair + 1, mark, SELECTED_BG)
                 styles['mark'] = curses.color_pair(pair) | curses.A_BOLD
                 lit_styles['mark'] = curses.color_pair(pair + 1) | curses.A_BOLD
-        keys = {curses.KEY_UP: 'up', curses.KEY_DOWN: 'down', curses.KEY_ENTER: 'enter',
+        keys = {curses.KEY_UP: 'up', curses.KEY_DOWN: 'down', curses.KEY_LEFT: 'left', curses.KEY_RIGHT: 'right',
+                curses.KEY_ENTER: 'enter',
                 curses.KEY_BACKSPACE: 'backspace', curses.KEY_PPAGE: 'pgup', curses.KEY_NPAGE: 'pgdn',
                 curses.KEY_HOME: 'home', curses.KEY_END: 'end'}
         mask, wheel_up, wheel_down = mouse_buttons(curses)
@@ -2192,10 +2247,10 @@ def main(argv=None):
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""In a terminal, aitop opens a live view of everything -a shows, refreshed
 every second. Keys: up/down or j/k move, Page Up and Page Down move a screen,
-Home and End go to the first and last row, Enter opens details, Space marks or
-unmarks a row (several can be marked), l shows hidden records, a switches between
-both AIs, Claude and Codex, / searches titles, Esc clears the search and then the
-marks, q quits. With the mouse, a click selects a row, a double click opens its
+Home and End go to the first and last row, left and right scroll the whole list
+sideways when a row does not fit, Enter opens details, Space marks or unmarks a row
+(several can be marked), l shows hidden records, a switches between both AIs, Claude
+and Codex, / searches titles, Esc clears the search and then the marks, q quits. With the mouse, a click selects a row, a double click opens its
 details and the wheel moves. --ai, --kind and -l set what it shows first.
 Marked rows are written to ~/.local/state/aitop/marked.json (AITOP_MARKS_FILE
 overrides it) while the view runs, and the file goes when the marks are cleared or

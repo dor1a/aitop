@@ -30,7 +30,7 @@ Read-only: it never starts, resumes or stops anything.
   ○ recent-output                                         12s ago     claude  status router
   ◐ in-progress                                           40s ago     codex   review aibus
 
- ↑↓ move  ⏎ details  l show 14 hidden  a AI  / search  q quit                                   6 shown
+ ↑↓ move │ ⏎ details │ ←→ scroll │ space mark │ l show 14 hidden │ a AI │ / search │ q quit     6 shown
 ```
 
 ## Install
@@ -70,6 +70,7 @@ In a terminal, `aitop` opens the live view. Rows are grouped, each with a colore
 | ↑ ↓, `j` `k` or the mouse wheel | Move the selection |
 | Page Up, Page Down | Move a screen at a time |
 | Home, End | Go to the first or last row |
+| ← → | Scroll the whole list sideways to read long rows. The position stays when the selection moves |
 | Click | Select a row |
 | Enter or double click | Open or close details |
 | Space | Mark or unmark the selected row. Several rows can be marked |

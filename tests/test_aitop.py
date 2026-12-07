@@ -1275,6 +1275,82 @@ class TuiTests(unittest.TestCase):
                 self.assertIn('shown', bar)
                 self.assertNotIn('…', bar)
 
+    def test_left_and_right_scroll_the_whole_list(self):
+        rows = self.rows()
+        rows[0]['last_line'] = '[2/4] ' + '조회하는 중 ' * 20 + 'now ends'
+        rows[2]['title'] = '홈 맥 남은 할일 ' * 30 + 'title ends'
+        v = view()
+
+        def frame(width=120):
+            lines = status.tui_screen(rows, [], 2000, v, width, 24)
+            drawn = [text(lines[1])] + [text(line) for line in lines if line[2]]
+            self.assertEqual({status.cell_width(t) for t in drawn}, {width}, drawn)
+            return drawn, text(lines[-1])
+
+        first, bar = frame()
+        self.assertIn('⏎ details │ ←→ scroll │', bar)
+        status.tui_handle(v, 'left', rows)  # nothing to the left yet
+        self.assertEqual(frame()[0], first)
+        # The header and every column move together; the arrow and the mark stay.
+        v['step'] = 4
+        status.tui_handle(v, 'right', rows)
+        moved = frame()[0]
+        self.assertTrue(moved[0].startswith('‹ E ') and moved[1].startswith('▶ nning'), moved[:2])
+        self.assertEqual(moved[1].index('1h00m'), first[1].index('1h00m') - 4)
+        self.assertEqual(moved[0].index('UPTIME'), moved[1].index('1h00m'))
+        # The position stays when the selection moves.
+        status.tui_handle(v, 'down', rows)
+        self.assertEqual([t[1:] for t in frame()[0]], [t[1:] for t in moved])
+        # A long NOW is written out on the way, and the end of the longest row can be reached.
+        seen = ''
+        for _ in range(20):
+            seen += '\n'.join(frame()[0])
+            status.tui_handle(v, 'right', rows)
+        end, kept = frame()[0], v['shift']
+        self.assertIn('now ends', seen)
+        self.assertTrue(any(t.endswith('title ends') for t in end), end)
+        # A row that gets shorter for a while does not take the position back.
+        title, rows[2]['title'] = rows[2]['title'], 'short'
+        frame()
+        rows[2]['title'] = title
+        self.assertEqual((frame()[0], v['shift']), (end, kept))
+        # One step back from the end moves it at once.
+        status.tui_handle(v, 'left', rows)
+        self.assertFalse(any('title ends' in t for t in frame()[0]))
+        # With nothing cut there is no hint, and while typing the arrows do nothing.
+        self.assertNotIn('←→', text(status.tui_screen(self.rows(), [], 2000, view(), 130, 24)[-1]))
+        v['typing'], kept = 'a', v['shift']
+        status.tui_handle(v, 'right', rows)
+        self.assertEqual((v['typing'], v['shift']), ('a', kept))
+        v['typing'] = None
+        for width in (70, 58, 40, 20, 5, 2, 1):
+            for key in ('right', 'right', 'left'):
+                lines = status.tui_screen(rows, [], 2000, v, width, 24)
+                self.assertTrue(all(status.cell_width(text(line)) <= width for line in lines), width)
+                status.tui_handle(v, key, rows)
+
+    def test_scrolling_shows_every_part_of_now_and_the_title(self):
+        words = ' '.join(f'{n:03d}' for n in range(70))
+        for field in ('last_line', 'title'):
+            for width in (80, 100, 120, 160, 200, 250):
+                rows, v, seen = self.rows(), view(), set()
+                rows[0][field] = words
+                for _ in range(40):
+                    lines = status.tui_screen(rows, [], 2000, v, width, 24)
+                    row = next(text(line) for line in lines if line[2] == ('claude', 'task', 'b1'))
+                    seen |= {n for n in words.split() if n in row}
+                    status.tui_handle(v, 'right', rows)
+                self.assertEqual(sorted(set(words.split()) - seen), [], (field, width))
+
+    def test_slide_moves_colored_segments_and_keeps_the_width(self):
+        line = [('예정 ', 's'), ('a가b나', ''), ('', 'x'), ('e\u0301nd', 'm')]
+        for width in (1, 2, 5, 9, 14, 30):
+            for shift in range(20):
+                out = status.slide(line, shift, width)
+                self.assertEqual(sum(status.cell_width(t) for t, _ in out), width, (shift, width, out))
+        # 예 is gone, half of 정 is a blank, and the rest keeps its style.
+        self.assertEqual(status.slide(line, 3, 20)[:2], [('  ', 's'), ('a가b나', '')])
+
     def test_hidden_records_and_filters_follow_the_view(self):
         rows = self.rows()
         shown = lambda v: [r['id'] for r in status.tui_visible(rows, v)]
