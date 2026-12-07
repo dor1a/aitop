@@ -221,6 +221,29 @@ class ClaudeSessionTests(unittest.TestCase):
                 status.render(rows, False, False, 100000)
             self.assertNotIn('claude session', output.getvalue())
 
+    def test_session_the_user_stopped_is_stopped_until_they_write_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = Path('/work/project')
+            logs = root / 'projects/-work-project'
+            logs.mkdir(parents=True)
+
+            def state(*contents):
+                entries = [dict(type='user', cwd=str(project), timestamp=100 + n, message=dict(content=content))
+                           for n, content in enumerate(('Go',) + contents)]
+                (logs / 'session-1.jsonl').write_text('\n'.join(map(json.dumps, entries)))
+                return status.ClaudeReader(root).read(project, False, 100000)[0]['state']
+
+            stop = '[Request interrupted by user]'
+            self.assertEqual(state([dict(type='text', text=stop)]), 'stopped')
+            self.assertEqual(state(stop), 'stopped')
+            self.assertEqual(state([dict(type='text', text='[Request interrupted by user for tool use]')]), 'stopped')
+            self.assertEqual(state(stop, 'Go on'), 'unknown')
+            self.assertEqual(state(stop + ' go on'), 'unknown')
+            self.assertEqual(state([dict(type='text', text=stop), dict(type='text', text='Go on')]), 'unknown')
+            self.assertEqual(state([]), 'unknown')
+
+
 class ClaudeAgentTests(unittest.TestCase):
     def agent(self, directory, lines, now=None, meta=None):
         path = Path(directory) / 'agent-a1.jsonl'

@@ -563,8 +563,17 @@ def waiting_monitors(project, now, session, titles, files):
 NOTICE_MARK = b'<task-notification>'
 NOTICE = re.compile(r'<task-id>([^<]+)</task-id>.*?<status>([^<]+)</status>', re.S)
 NOTICE_STATES = {'killed': 'stopped', 'stopped': 'stopped', 'completed': 'finished', 'failed': 'failed'}
-# Stopping an agent leaves this user record in its transcript, next to the notice.
+# Stopping a session's turn or an agent leaves this user record in its transcript.
 INTERRUPTED = '[Request interrupted'
+
+
+def interrupted(record):
+    """Whether a record is the one a stop leaves, and nothing the user wrote."""
+    content = record.get('message', {}).get('content')
+    if isinstance(content, list):
+        content = content[0].get('text') if len(content) == 1 and isinstance(content[0], dict) else None
+    return (record.get('type') == 'user' and isinstance(content, str)
+            and content.startswith(INTERRUPTED) and content.find(']') == len(content) - 1)
 
 
 def resumed_after(records_, at):
@@ -1017,6 +1026,9 @@ class ClaudeReader:
         # over until someone resumes the session, so it should not stay unknown forever.
         elif latest.get('isApiErrorMessage'):
             state = 'failed'
+        # Nothing runs after the user stops a turn, until they write again.
+        elif interrupted(latest):
+            state = 'stopped'
         title = next((r.get('customTitle') or r.get('aiTitle') for r in reversed(last)
                       if r.get('customTitle') or r.get('aiTitle')), '')
         title = title or next((r.get('slug') for r in reversed(messages) if r.get('slug')), '')
@@ -2229,8 +2241,8 @@ States:
   turn-complete  Last turn ended; not proof the whole task succeeded.
   finished       Subagent handed its result back, or a background command exited with code 0.
   failed         A background command exited non-zero, or a session's last turn ended on an API error.
-  stopped        A background command was killed, a Codex turn was interrupted, or a Claude agent
-                 was stopped by its session or the user.
+  stopped        A background command was killed, a Claude session's or Codex turn was interrupted,
+                 or a Claude agent was stopped by its session or the user.
   scheduled      A scheduled job waiting for its next run.
   due            A scheduled job past its time; it runs once its session is idle.
   ok, warn       What a tool last reported on aibus.
