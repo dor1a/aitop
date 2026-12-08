@@ -70,7 +70,7 @@ In a terminal, `aitop` opens the live view. Rows are grouped, each with a colore
 | ↑ ↓, `j` `k` or the mouse wheel | Move the selection |
 | Page Up, Page Down | Move a screen at a time |
 | Home, End | Go to the first or last row |
-| ← → | Scroll the whole list sideways to read long rows. The position stays when the selection moves |
+| ← → | Scroll the whole list sideways to read long titles. NOW keeps its width so the columns stay in line; Enter shows it in full. The position stays when the selection moves |
 | Click | Select a row |
 | Enter or double click | Open or close details |
 | Space | Mark or unmark the selected row. Several rows can be marked |

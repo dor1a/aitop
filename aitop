@@ -1723,7 +1723,7 @@ def tui_last(r, now):
     return '' if age is None else 'now' if age < 2 else f'{duration(age)} ago'
 
 
-# How much of NOW and a title there is to scroll through.
+# How much of a title there is to scroll through.
 SCROLL_TEXT = 1000
 # The cells before the state icon, for the selection arrow and the mark. They do not scroll.
 LEAD = 2
@@ -1733,7 +1733,7 @@ def tui_cells(r, now):
     code = r.get('exit_code')
     return {
         'state': r['state'] + (f'({code})' if code is not None else ''),
-        'now': clean(r.get('last_line') or '', SCROLL_TEXT),
+        'now': clean(r.get('last_line') or '', 300),
         'uptime': duration(r['uptime']) if r.get('uptime') is not None else '',
         'idle': tui_last(r, now),
         'ai': r['ai'],
@@ -1742,7 +1742,7 @@ def tui_cells(r, now):
 
 
 def tui_row(r, now, cols, selected, marked=False, full=False):
-    """One row's segments. With full, NOW and the title are not cut to their columns."""
+    """One row's segments. With full, the title, the last column, is not cut to its width."""
     icon, style = TUI_ICONS.get(r['state'], ('·', 'dim'))
     cells = tui_cells(r, now)
     # The selection arrow and the mark share the two cells before the state icon; the
@@ -1751,7 +1751,7 @@ def tui_row(r, now, cols, selected, marked=False, full=False):
     second = ('*', 'mark') if selected and marked else (' ', '')
     segments = [first, second, (icon + ' ', style)]
     for name, _, width, align in cols:
-        if full and name in ('now', 'title'):
+        if full and name == 'title':
             width = max(width, cell_width(cells[name]))
         text = fit(cells[name], width, align)
         # A marked row's text takes the mark color; the state keeps its own.
@@ -1928,13 +1928,14 @@ def tui_screen(rows, warnings, now, view, width, height):
     marked &= {tui_key(r) for r in rows}
     both = view['ai'] == 'both' and len({r['ai'] for r in shown}) > 1
     cols = tui_columns(width, both)
-    # Left and right move every row and the header together. Once moved, NOW and the title are
-    # written out in full, so the end of the longest row can be reached.
+    # Left and right move every row and the header together. Once moved, the title is written out
+    # in full, so the end of the longest row can be reached. The other columns keep their widths:
+    # a column that grew with its text would push the rest of its row out of line with the others.
     full = {tui_key(r): tui_row(r, now, cols, tui_key(r) == view['selected'], tui_key(r) in marked, True) for r in shown}
     view['over'] = max([0] + [sum(cell_width(text) for text, _ in segments) - width for segments in full.values()])
-    # Half a screen, but not past where the unmoved row cuts NOW: the words there would never show.
-    widths = {name: w for name, _, w, _ in cols}
-    view['step'] = max(1, min(width // 2, LEAD + widths['state'] + 2 + widths['now'] - 3))
+    # Half a screen, but not past where the unmoved row cuts the title at the screen's edge: the
+    # words there would never show.
+    view['step'] = max(1, min(width // 2, width - LEAD - 3))
     shift = min(view.setdefault('shift', 0), view['over'])
     scope = {'both': 'claude+codex', 'claude': 'claude', 'codex': 'codex'}[view['ai']]
     flags = ([scope, 'all projects'] + (['showing hidden'] if view['show_all'] else [])

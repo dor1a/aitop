@@ -1301,13 +1301,25 @@ class TuiTests(unittest.TestCase):
         # The position stays when the selection moves.
         status.tui_handle(v, 'down', rows)
         self.assertEqual([t[1:] for t in frame()[0]], [t[1:] for t in moved])
-        # A long NOW is written out on the way, and the end of the longest row can be reached.
+        # Only the title, the last column, is written out in full: a long NOW keeps its width, so
+        # every row's UPTIME stays under the header's at each step, and the end of the longest
+        # row can be reached.
         seen = ''
         for _ in range(20):
+            lines = status.tui_screen(rows, [], 2000, v, 120, 24)
+            header = text(lines[1])
+            if 'UPTIME' in header:
+                for line in lines:
+                    r = next((r for r in rows if line[2] == status.tui_key(r)), None)
+                    if r and r.get('uptime') is not None:
+                        # Screen cells, not characters: NOW holds wide Korean letters.
+                        drawn = text(line)
+                        cell = status.cell_width(drawn[:drawn.index(status.duration(r['uptime']))])
+                        self.assertEqual(cell, header.index('UPTIME'), r['id'])
             seen += '\n'.join(frame()[0])
             status.tui_handle(v, 'right', rows)
         end, kept = frame()[0], v['shift']
-        self.assertIn('now ends', seen)
+        self.assertNotIn('now ends', seen)
         self.assertTrue(any(t.endswith('title ends') for t in end), end)
         # A row that gets shorter for a while does not take the position back.
         title, rows[2]['title'] = rows[2]['title'], 'short'
@@ -1329,9 +1341,9 @@ class TuiTests(unittest.TestCase):
                 self.assertTrue(all(status.cell_width(text(line)) <= width for line in lines), width)
                 status.tui_handle(v, key, rows)
 
-    def test_scrolling_shows_every_part_of_now_and_the_title(self):
+    def test_scrolling_shows_every_part_of_the_title(self):
         words = ' '.join(f'{n:03d}' for n in range(70))
-        for field in ('last_line', 'title'):
+        for field in ('title',):
             for width in (80, 100, 120, 160, 200, 250):
                 rows, v, seen = self.rows(), view(), set()
                 rows[0][field] = words
