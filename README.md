@@ -129,7 +129,7 @@ aitop reads with `aibus ls --json --reader aitop`, so `aibus status` shows when 
 
 | State | Meaning |
 | -- | -- |
-| `running` | A live process: a Claude output writer, a Codex command with its thread ID, or an aibus entry |
+| `running` | A live process: a Claude output writer, a Claude session whose turn has not ended (it may be waiting on an approval), a Codex command with its thread ID, or an aibus entry |
 | `in-progress` | Recorded as running. Not a live process check; after four minutes without updates it becomes `unknown` |
 | `recent-output` | Recent transcript activity, not proof of a running process |
 | `unknown` | Needs checking, and stays visible regardless of age |

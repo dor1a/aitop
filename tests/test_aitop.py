@@ -243,6 +243,81 @@ class ClaudeSessionTests(unittest.TestCase):
             self.assertEqual(state([dict(type='text', text=stop), dict(type='text', text='Go on')]), 'unknown')
             self.assertEqual(state([]), 'unknown')
 
+    def test_session_with_its_process_alive_and_turn_open_is_running(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = Path('/work/project')
+            logs = root / 'projects/-work-project'
+            logs.mkdir(parents=True)
+
+            def read(last, now, live):
+                entries = [dict(type='user', cwd=str(project), timestamp=100, message=dict(content='Go')), last]
+                (logs / 'session-1.jsonl').write_text('\n'.join(map(json.dumps, entries)))
+                with patch.object(status, 'claude_processes', return_value=live):
+                    return status.ClaudeReader(root).read(project, False, now)[0]
+
+            tool = dict(type='assistant', timestamp=101, message=dict(stop_reason='tool_use', content=[]))
+            done = dict(type='assistant', timestamp=101, message=dict(stop_reason='end_turn', content=[]))
+            # One long tool call keeps the transcript quiet past four minutes.
+            row = read(tool, 1000, {'session-1': 50.0})
+            self.assertEqual((row['state'], row['evidence']), ('running', 'local transcript + running session process'))
+            self.assertEqual(read(tool, 120, {'session-1': 50.0})['state'], 'running')
+            self.assertEqual(read(tool, 1000, {'other': 50.0})['state'], 'unknown')
+            self.assertEqual(read(tool, 1000, None)['state'], 'unknown')
+            self.assertEqual(read(done, 1000, {'session-1': 50.0})['state'], 'turn-complete')
+
+    def test_session_ending_on_a_line_longer_than_the_tail_read_still_shows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = Path('/work/project')
+            logs = root / 'projects/-work-project'
+            logs.mkdir(parents=True)
+
+            def read(*entries, live=None):
+                (logs / 'session-1.jsonl').write_text(''.join(
+                    json.dumps(e, separators=(',', ':')) + '\n' for e in entries))
+                with patch.object(status, 'claude_processes', return_value=live):
+                    return [r for r in status.ClaudeReader(root).read(project, False, 400) if r['kind'] == 'session']
+
+            user = dict(type='user', cwd=str(project), timestamp=100, slug='big-write', message=dict(content='Go'))
+            # A Write call holding more than READ_CAP is the last record while the file is written.
+            write = dict(isSidechain=False, message=dict(role='assistant', stop_reason='tool_use', content=[dict(
+                type='tool_use', id='t1', name='Write', input=dict(file_path='/work/project/big.txt',
+                                                                   content='x' * (status.READ_CAP + 1)))]),
+                         type='assistant', timestamp=101, cwd=str(project))
+            rows = read(user, write, live={'session-1': 50.0})
+            self.assertEqual([(r['state'], r['title'], r['updated']) for r in rows], [('running', 'big-write', 101)])
+            self.assertEqual([r['state'] for r in read(user, write)], ['unknown'])
+            # A pasted image is followed by small records that are not messages.
+            image = dict(type='user', timestamp=200, message=dict(role='user', content=[
+                dict(type='image', source=dict(type='base64', data='A' * (status.READ_CAP + 1))),
+                dict(type='text', text='look')]))
+            done = dict(type='assistant', timestamp=101, message=dict(stop_reason='end_turn', content=[]))
+            rows = read(user, done, image, dict(type='api-request', timestamp=201), live={'session-1': 50.0})
+            self.assertEqual([(r['state'], r['updated']) for r in rows], [('running', 200)])
+
+    def test_a_scheduled_prompt_starts_a_turn_and_other_meta_records_do_not(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = Path('/work/project')
+            logs = root / 'projects/-work-project'
+            logs.mkdir(parents=True)
+
+            def state(*entries, now=320, live=None):
+                (logs / 'session-1.jsonl').write_text('\n'.join(map(json.dumps, entries)))
+                with patch.object(status, 'claude_processes', return_value=live):
+                    return status.ClaudeReader(root).read(project, False, now)[0]['state']
+
+            user = dict(type='user', cwd=str(project), timestamp=100, message=dict(content='Go'))
+            done = dict(type='assistant', timestamp=101, message=dict(stop_reason='end_turn', content=[]))
+            fired = ClaudeCronTests.fired(300, '예약')
+            self.assertEqual(state(user, done, *fired, live={'session-1': 50.0}), 'running')
+            self.assertEqual(state(user, done, *fired), 'recent-output')
+            self.assertEqual(state(user, done, *fired, dict(type='assistant', timestamp=310, message=dict(
+                stop_reason='end_turn', content=[])), live={'session-1': 50.0}), 'turn-complete')
+            note = dict(type='user', timestamp=300, isMeta=True, message=dict(role='user', content='<note>'))
+            self.assertEqual(state(user, done, note, live={'session-1': 50.0}), 'turn-complete')
+
 
 class ClaudeAgentTests(unittest.TestCase):
     def agent(self, directory, lines, now=None, meta=None):
@@ -1615,6 +1690,29 @@ class ReadCacheTests(unittest.TestCase):
             self.assertEqual(status.records(path, tail=True)[-1], {'n': 2})
         # The head once, the tail before and after the append.
         self.assertEqual(len(calls), 3)
+
+    def test_tail_read_goes_on_before_a_line_too_long_for_it(self):
+        path = self.dir / 'a.jsonl'
+
+        def tail(*lines):
+            path.write_text(''.join(lines))
+            status.CACHE.clear()
+            with patch.object(status, 'READ_CAP', 600), patch.object(status, 'LONG_LINE_CAP', 5000), \
+                 patch.object(status, 'LONG_TEXT', 100), patch.object(status, 'LONG_LINES', 1):
+                return status.records(path, tail=True)
+
+        small = [json.dumps({'n': n, 'pad': 'x' * 80}) + '\n' for n in range(20)]
+        long = json.dumps({'n': 'long', 'text': 'y' * 1000, 'keep': 'z' * 50}) + '\n'
+        rows = tail(*small, long, small[0])
+        # The long line keeps its short fields and does not use up the window before it.
+        self.assertEqual(rows[-2], {'n': 'long', 'text': '', 'keep': 'z' * 50})
+        self.assertEqual([r['n'] for r in rows[:-2]], list(range(16, 20)))
+        self.assertEqual(rows[-1]['n'], 0)
+        # Past LONG_LINE_CAP the read ends at the long line, and a final line still being written is skipped.
+        self.assertEqual(tail(*small, json.dumps({'text': 'y' * 6000}) + '\n', small[0]), [rows[-1]])
+        self.assertEqual([r['n'] for r in tail(*small, long[:-10])], list(range(15, 20)))
+        # At most LONG_LINES long lines are read.
+        self.assertEqual(tail(*small, long, long, small[0]), rows[-2:])
 
     def test_older_task_lookup_is_kept(self):
         transcript = self.dir / 's.jsonl'

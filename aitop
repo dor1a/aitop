@@ -27,6 +27,14 @@ HIDDEN_KEEP = 24 * 3600
 # Stored Codex commands read per thread for -l, newest first.
 CODEX_COMMANDS = 20
 READ_CAP = 1024 * 1024
+# A line longer than READ_CAP (a pasted image, a large file written or read) would
+# leave the tail read without the record it ends on, so it is read whole up to
+# LONG_LINE_CAP and the read goes on before it, for at most LONG_LINES such lines.
+# Strings over LONG_TEXT in it are dropped: nothing here reads them, and the cache
+# would hold them.
+LONG_LINE_CAP = 8 * READ_CAP
+LONG_LINES = 4
+LONG_TEXT = 64 * 1024
 # The live view reads everything every second, and most transcripts stop changing
 # once their session or agent ends. Parsed reads are kept here and reused while the
 # file stays the same. collect() drops what a pass did not use, so files that are
@@ -34,9 +42,9 @@ READ_CAP = 1024 * 1024
 CACHE, USED = {}, set()
 
 
-def object_json(value):
+def object_json(value, hook=None):
     try:
-        data = json.loads(value)
+        data = json.loads(value, object_hook=hook)
         return data if isinstance(data, dict) else {}
     except (ValueError, TypeError):
         return {}
@@ -70,17 +78,53 @@ def records(path, tail=False):
         return hit[1]
     try:
         with path.open('rb') as stream:
-            size = stream.seek(0, 2)
-            offset = max(0, size - READ_CAP) if tail else 0
-            stream.seek(offset)
-            if offset:
-                stream.readline(READ_CAP)
-            data = stream.read(READ_CAP)
+            rows = tail_records(stream, stream.seek(0, 2)) if tail else parse(stream.read(READ_CAP))
     except OSError:
         return []
-    rows = parse(data)
     CACHE[key] = (stamp, rows)
     return rows
+
+
+def tail_records(stream, size):
+    """Records on the complete lines of the last READ_CAP bytes; long lines do not count."""
+    end, budget, rows = size, READ_CAP, []
+    for left in range(LONG_LINES, -1, -1):
+        start = max(0, end - budget)
+        stream.seek(start)
+        data = stream.read(end - start)
+        if not start:
+            return parse(data) + rows
+        # The window starts inside a line; with no newline it is all one line still being written.
+        cut = data.find(b'\n') + 1 or len(data)
+        rows[:0] = parse(data[cut:])
+        budget -= len(data) - cut
+        begin = line_start(stream, start, LONG_LINE_CAP - cut) if left else None
+        # A line that only missed the window is left out, and one too long to read ends the read.
+        if begin is None or start + cut - begin <= READ_CAP:
+            break
+        stream.seek(begin)
+        record = object_json(stream.read(start + cut - begin), short_strings)
+        rows[:0] = [record] if record else []
+        end = begin
+    return rows
+
+
+def line_start(stream, at, limit):
+    """Where the line running through `at` starts, or None if more than `limit` bytes back."""
+    low = max(0, at - limit)
+    while at > low:
+        step = min(64 * 1024, at - low)
+        stream.seek(at - step)
+        found = stream.read(step).rfind(b'\n')
+        if found >= 0:
+            return at - step + found + 1
+        at -= step
+    return 0 if at == 0 else None
+
+
+def short_strings(item):
+    return {key: '' if isinstance(value, str) and len(value) > LONG_TEXT else value
+            for key, value in item.items()}
 
 
 def parse(data):
@@ -985,8 +1029,10 @@ class ClaudeReader:
                     break
         result, live = [], None
         for root in roots:
+            if live is None:
+                live = claude_processes(self.home) or {}
             for path in root.glob('*.jsonl'):
-                session = self.session(path, root.name, now)
+                session = self.session(path, root.name, now, live)
                 if session:
                     result.append(session)
             for path in root.glob('*/subagents/agent-*.jsonl'):
@@ -1006,15 +1052,15 @@ class ClaudeReader:
                                   evidence='transcript activity; workflow completion unknown'))
             result.extend(task_rows(root, now))
             # Scheduled jobs die with their process, so only running sessions are read.
-            if live is None:
-                live = claude_processes(self.home) or {}
             result.extend(cron_rows(root, now, live))
         return result
 
-    def session(self, path, cwd, now):
+    def session(self, path, cwd, now, live=None):
         first, last = records(path), records(path, tail=True)
-        messages = [r for r in last if r.get('type') in ('user', 'assistant')
-                    and not r.get('isSidechain') and not r.get('isMeta')]
+        # Meta records are notes Claude Code adds to a turn, except the prompt a scheduled
+        # job sends: that one starts a turn of its own.
+        messages = [r for r in last if r.get('type') in ('user', 'assistant') and not r.get('isSidechain')
+                    and (not r.get('isMeta') or r.get('turnOrigin') == 'scheduled')]
         if not messages:
             return None
         latest = messages[-1]
@@ -1029,12 +1075,18 @@ class ClaudeReader:
         # Nothing runs after the user stops a turn, until they write again.
         elif interrupted(latest):
             state = 'stopped'
+        evidence = 'local transcript; no live process probe'
+        # A turn that has not ended is running while its Claude process lives, however long
+        # one tool call keeps the transcript quiet. It may also be waiting on an approval;
+        # the transcript cannot tell the two apart.
+        if state in ('unknown', 'recent-output') and path.stem in (live or {}):
+            state, evidence = 'running', 'local transcript + running session process'
         title = next((r.get('customTitle') or r.get('aiTitle') for r in reversed(last)
                       if r.get('customTitle') or r.get('aiTitle')), '')
         title = title or next((r.get('slug') for r in reversed(messages) if r.get('slug')), '')
         cwd = latest.get('cwd') or next((r.get('cwd') for r in first if r.get('cwd')), cwd)
         return row('claude', 'session', path.stem, cwd, updated, state,
-                   title or '(untitled)', evidence='local transcript; no live process probe')
+                   title or '(untitled)', evidence=evidence)
 
     def agent(self, path, cwd, now, parent):
         meta = read_object(path.with_suffix('.meta.json'))
@@ -2293,7 +2345,8 @@ States:
   in-progress    Recorded running; not a live process check.
   recent-output Recent transcript activity; not proof of a running process.
   unknown        Status needs checking; stays visible regardless of age.
-  running        Live aibus entry, Claude output writer, or Codex child process with its thread ID.
+  running        Live aibus entry, Claude output writer, Claude session process with its turn open
+                 (or waiting on an approval), or Codex child process with its thread ID.
   turn-complete  Last turn ended; not proof the whole task succeeded.
   finished       Subagent handed its result back, or a background command exited with code 0.
   failed         A background command exited non-zero, or a session's last turn ended on an API error.
