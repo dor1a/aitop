@@ -183,7 +183,8 @@ def timestamp(value):
         if isinstance(value, (float, int)):
             return value / 1000 if value > 10**11 else value
         return datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
-    except (ValueError, TypeError, AttributeError):
+    # An integer too large for a float, such as 10**400, raises OverflowError.
+    except (ValueError, TypeError, AttributeError, OverflowError):
         return 0
 
 

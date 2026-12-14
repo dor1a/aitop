@@ -435,6 +435,12 @@ class ClaudeAgentTests(unittest.TestCase):
             self.assertEqual(status.task_notices(parent), {'a3': ('failed', 1794725642.526)})
             self.assertEqual(status.task_notices(Path(directory) / 'missing.jsonl'), {})
 
+    def test_a_notice_time_too_large_for_a_float_reads_as_unknown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory) / 's1.jsonl'
+            parent.write_text(self.notice('a1', 'completed', at=10**400) + '\n')
+            self.assertEqual(status.task_notices(parent), {'a1': ('completed', 0)})
+
     def test_a_line_still_being_written_is_read_again_only_once_the_file_grows(self):
         with tempfile.TemporaryDirectory() as directory:
             parent = Path(directory) / 's1.jsonl'
