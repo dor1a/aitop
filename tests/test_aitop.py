@@ -214,11 +214,12 @@ class ClaudeSessionTests(unittest.TestCase):
                             message=dict(model='<synthetic>', stop_reason='refusal')),
                        dict(type='system', subtype='api_error')]
             (logs / 'session-1.jsonl').write_text('\n'.join(map(json.dumps, entries)))
-            rows = status.ClaudeReader(root).read(project, False, 100000)
+            # Within a day: older ended sessions are left out before they are read.
+            rows = status.ClaudeReader(root).read(project, False, 50000)
             self.assertEqual(rows[0]['state'], 'failed')
             output = io.StringIO()
             with redirect_stdout(output):
-                status.render(rows, False, False, 100000)
+                status.render(rows, False, False, 50000)
             self.assertNotIn('claude session', output.getvalue())
 
     def test_session_the_user_stopped_is_stopped_until_they_write_again(self):
@@ -232,7 +233,7 @@ class ClaudeSessionTests(unittest.TestCase):
                 entries = [dict(type='user', cwd=str(project), timestamp=100 + n, message=dict(content=content))
                            for n, content in enumerate(('Go',) + contents)]
                 (logs / 'session-1.jsonl').write_text('\n'.join(map(json.dumps, entries)))
-                return status.ClaudeReader(root).read(project, False, 100000)[0]['state']
+                return status.ClaudeReader(root).read(project, False, 50000)[0]['state']
 
             stop = '[Request interrupted by user]'
             self.assertEqual(state([dict(type='text', text=stop)]), 'stopped')
@@ -433,6 +434,18 @@ class ClaudeAgentTests(unittest.TestCase):
             parent.write_text(self.notice('a3', 'failed', at='2026-11-15T06:54:02.526Z') + '\n')
             self.assertEqual(status.task_notices(parent), {'a3': ('failed', 1794725642.526)})
             self.assertEqual(status.task_notices(Path(directory) / 'missing.jsonl'), {})
+
+    def test_a_line_still_being_written_is_read_again_only_once_the_file_grows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory) / 's1.jsonl'
+            line = self.notice('a1', 'killed')
+            parent.write_text(self.notice('a2', 'completed') + '\n' + line[:40])
+            self.assertEqual(status.task_notices(parent), {'a2': ('completed', 950)})
+            with patch.object(Path, 'open', side_effect=AssertionError('read again')):
+                self.assertEqual(status.task_notices(parent), {'a2': ('completed', 950)})
+            with parent.open('a') as stream:
+                stream.write(line[40:] + '\n')
+            self.assertEqual(status.task_notices(parent), {'a2': ('completed', 950), 'a1': ('killed', 950)})
 
 
 class MouseTests(unittest.TestCase):
@@ -1723,6 +1736,93 @@ class ReadCacheTests(unittest.TestCase):
             status.older_tasks(transcript, births)
             status.older_tasks(transcript, births)
         self.assertEqual(len(calls), 1)
+
+    def test_old_ended_transcripts_are_not_kept_parsed(self):
+        self.addCleanup(status.CACHE.clear)
+        status.CACHE.clear()
+        now = time.time()
+        old = now - 2 * status.HIDDEN_KEEP
+        project = self.dir / 'projects/-work-project'
+        agents = project / 'session-1/subagents'
+        agents.mkdir(parents=True)
+        stamp = datetime.fromtimestamp(old, timezone.utc).isoformat()
+        done = [dict(type='user', timestamp=stamp, message=dict(content='go')),
+                dict(type='assistant', timestamp=stamp, message=dict(content='ok', stop_reason='end_turn'))]
+
+        def write(path, lines, when, meta=None):
+            path.write_text(''.join(json.dumps(line) + '\n' for line in lines))
+            if meta is not None:
+                path.with_suffix('.meta.json').write_text(json.dumps(meta))
+                os.utime(path.with_suffix('.meta.json'), (when, when))
+            os.utime(path, (when, when))
+
+        write(project / 'session-1.jsonl', done, old)
+        write(agents / 'agent-meta.jsonl', done, old, dict(finished=True))
+        write(agents / 'agent-turn.jsonl', done, old, dict(description='turn'))
+        write(agents / 'agent-new.jsonl', done, now, dict(finished=True))
+        calls, patched = self.counted()
+
+        def ids():
+            with patched, patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.dir)}):
+                return sorted(r['id'] for r in status.collect('claude', Path('/work/project'), False, False, False)[1])
+
+        self.assertEqual(ids(), ['new'])
+        # The finished agent is judged by its metadata; the session and the agent whose
+        # transcript ended its turn are parsed once, then let go.
+        parsed = len(calls)
+        self.assertEqual(parsed, 3)
+        self.assertFalse([k for k in status.CACHE if k[0] == 'records' and 'agent-new' not in k[1]])
+        self.assertEqual(ids(), ['new'])
+        self.assertEqual(len(calls), parsed)
+        # A transcript that changes is read again.
+        write(agents / 'agent-turn.jsonl', done[:1], now, dict(description='turn'))
+        self.assertEqual(ids(), ['new', 'turn'])
+
+    def test_a_settled_agent_follows_its_task_notice(self):
+        self.addCleanup(status.CACHE.clear)
+        status.CACHE.clear()
+        old = time.time() - 2 * status.HIDDEN_KEEP
+        project = self.dir / 'projects/-work-project'
+        agents = project / 's1/subagents'
+        agents.mkdir(parents=True)
+        parent, path = project / 's1.jsonl', agents / 'agent-a1.jsonl'
+        path.write_text(json.dumps(dict(type='user', timestamp=old - 100, message=dict(content='go'))) + '\n')
+        os.utime(path, (old, old))
+
+        def notify(at):
+            with parent.open('a') as stream:
+                stream.write(json.dumps(dict(type='queue-operation', operation='enqueue', timestamp=at, content=(
+                    '<task-notification><task-id>a1</task-id><status>completed</status></task-notification>'))) + '\n')
+
+        def ids():
+            with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.dir)}):
+                return [r['id'] for r in status.collect('claude', Path('/work/project'), False, False, False)[1]]
+
+        notify(old - 50)
+        self.assertEqual(ids(), [])
+        self.assertEqual(ids(), [])
+        # The parent's notices stay read up to where they were while its agents are settled.
+        self.assertIn(('notices', str(parent)), status.CACHE)
+        # A newer notice dated before the agent's last message no longer ends it.
+        notify(old - 200)
+        self.assertEqual(ids(), ['a1'])
+
+    def test_a_clock_set_back_brings_a_settled_row_back(self):
+        self.addCleanup(status.CACHE.clear)
+        status.CACHE.clear()
+        agents = self.dir / 'projects/-work-project/s1/subagents'
+        agents.mkdir(parents=True)
+        path = agents / 'agent-a1.jsonl'
+        path.write_text(json.dumps(dict(type='user', timestamp=900, message=dict(content='go'))) + '\n')
+        path.with_suffix('.meta.json').write_text(json.dumps(dict(finished=True)))
+        os.utime(path, (1000, 1000))
+        reader = status.ClaudeReader(self.dir)
+
+        def ids(now):
+            return [r['id'] for r in reader.read(Path('/work/project'), False, now) if r['kind'] == 'agent']
+
+        self.assertEqual(ids(1000 + 2 * status.HIDDEN_KEEP), [])
+        self.assertEqual(ids(1000 + 3600), ['a1'])
 
     def test_collect_drops_what_it_did_not_read(self):
         status.CACHE[('records', str(self.dir / 'gone.jsonl'), False)] = ((0, 0, 0), [])

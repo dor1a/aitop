@@ -38,7 +38,8 @@ LONG_TEXT = 64 * 1024
 # The live view reads everything every second, and most transcripts stop changing
 # once their session or agent ends. Parsed reads are kept here and reused while the
 # file stays the same. collect() drops what a pass did not use, so files that are
-# gone do not pile up.
+# gone do not pile up. Transcripts whose rows collect() leaves out for good (ended,
+# over a day old) are only remembered by their stamp; see unless_settled().
 CACHE, USED = {}, set()
 
 
@@ -55,6 +56,51 @@ def read_object(path):
         return object_json(path.read_text())
     except OSError:
         return {}
+
+
+def file_stamp(path):
+    """A file's inode, size and modification time, or None if it cannot be read."""
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def agent_stamp(path):
+    """What an agent's row depends on: its transcript, its metadata, and the last task
+    notice its parent session got for it."""
+    own = file_stamp(path)
+    if own is None:
+        return None
+    notice = task_notices(path.parents[1].with_suffix('.jsonl')).get(path.stem.removeprefix('agent-'))
+    return own, file_stamp(path.with_suffix('.meta.json')), notice
+
+
+def unless_settled(path, stamp, now, make):
+    """make()'s row for a transcript, or None while that row is known to be left out.
+
+    collect() drops an ended row once it is a day old. While the files the row comes
+    from keep their stamp, the row stays ended, so it is not made again until the
+    stamp changes or the clock is set back inside the day, and the records read for
+    it are let go. A long session with hundreds of finished agents then costs a stat
+    per file each pass, instead of every transcript staying parsed in memory.
+    """
+    if stamp is None:
+        return make()
+    key = ('settled', str(path))
+    USED.add(key)
+    hit = CACHE.get(key)
+    if hit and hit[0] == stamp and now - hit[1] > HIDDEN_KEEP:
+        return None
+    result = make()
+    if result is None or not dropped(result, now):
+        CACHE.pop(key, None)
+        return result
+    CACHE[key] = (stamp, result['updated'])
+    for tail in (False, True):
+        CACHE.pop(('records', str(path), tail), None)
+    return None
 
 
 def records(path, tail=False):
@@ -642,7 +688,8 @@ def task_notices(path):
     """The last status a session transcript was notified of, and when, by task ID.
 
     Transcripts only grow and can reach hundreds of megabytes, so a pass reads only
-    the complete lines appended since the previous pass.
+    the complete lines appended since the previous pass. Each agent of a session
+    asks, so a line still being written is read again only once the file grows.
     """
     try:
         info = path.stat()
@@ -650,10 +697,10 @@ def task_notices(path):
         return {}
     key = ('notices', str(path))
     USED.add(key)
-    inode, offset, found = CACHE.get(key, (info.st_ino, 0, {}))
+    inode, offset, seen, found = CACHE.get(key, (info.st_ino, 0, 0, {}))
     if inode != info.st_ino or info.st_size < offset:
-        offset, found = 0, {}
-    if info.st_size == offset:
+        offset, seen, found = 0, 0, {}
+    if info.st_size in (offset, seen):
         return found
     found = dict(found)
     try:
@@ -677,9 +724,10 @@ def task_notices(path):
                     if record.get('type') == 'queue-operation' and record.get('operation') == 'enqueue':
                         for task, told in NOTICE.findall(str(record.get('content') or '')):
                             found[task] = (told, timestamp(record.get('timestamp')))
+            seen = stream.tell()
     except OSError:
         return found
-    CACHE[key] = (info.st_ino, offset, found)
+    CACHE[key] = (info.st_ino, offset, seen, found)
     return found
 
 
@@ -1032,11 +1080,16 @@ class ClaudeReader:
             if live is None:
                 live = claude_processes(self.home) or {}
             for path in root.glob('*.jsonl'):
-                session = self.session(path, root.name, now, live)
+                session = unless_settled(path, file_stamp(path), now,
+                                         lambda path=path: self.session(path, root.name, now, live))
                 if session:
                     result.append(session)
             for path in root.glob('*/subagents/agent-*.jsonl'):
-                result.append(self.agent(path, root.name, now, path.parents[1].name))
+                agent = unless_settled(path, agent_stamp(path), now,
+                                       lambda path=path: self.agent(path, root.name, now, path.parents[1].name,
+                                                                    skip_ended=True))
+                if agent:
+                    result.append(agent)
             for directory in root.glob('*/subagents/workflows/wf_*'):
                 if not directory.is_dir():
                     continue
@@ -1088,10 +1141,17 @@ class ClaudeReader:
         return row('claude', 'session', path.stem, cwd, updated, state,
                    title or '(untitled)', evidence=evidence)
 
-    def agent(self, path, cwd, now, parent):
+    def agent(self, path, cwd, now, parent, skip_ended=False):
         meta = read_object(path.with_suffix('.meta.json'))
-        first, last = records(path), records(path, tail=True)
         updated = mtime(path)
+        # The metadata alone shows an agent that ended. A day later collect() drops its
+        # row, so a caller that only lists rows need not parse the transcript for it.
+        ended = 'stopped' if meta.get('stoppedByUser') else 'finished' if meta.get('finished') else None
+        if skip_ended and ended and now - updated > HIDDEN_KEEP:
+            return row('claude', 'agent', path.stem.removeprefix('agent-'), cwd, updated, ended,
+                       meta.get('description') or meta.get('agentType') or '(no description)',
+                       parent=parent, evidence='metadata')
+        first, last = records(path), records(path, tail=True)
         state = recent_state(updated, now)
         assistant = [r.get('message', {}) for r in last if r.get('type') == 'assistant']
         # Hook attachments can trail the final turn, so judge by the last message.
@@ -1590,6 +1650,11 @@ def hidden_by_default(r):
     return bool(r.get('archived')) or r['state'] in TERMINAL_STATES or (r['ai'] == 'aibus' and r['state'] == 'ok')
 
 
+def dropped(r, now):
+    """Rows collect() leaves out: hidden by default and not updated for HIDDEN_KEEP."""
+    return hidden_by_default(r) and now - r['updated'] > HIDDEN_KEEP
+
+
 def render(rows, verbose, show_all, now):
     # As in the live view: aibus rows first, MCP before the other sources, then Claude and Codex work.
     kind_order = {'session': 2, 'workflow': 3, 'agent': 4, 'task': 5}
@@ -1640,7 +1705,7 @@ def collect(ai, project, all_projects, include_ended, bus, kind=None):
         warnings.extend(bus_warnings)
     if kind:
         rows = [r for r in rows if has_kind(r, kind)]
-    rows = [r for r in rows if not (hidden_by_default(r) and now - r['updated'] > HIDDEN_KEEP)]
+    rows = [r for r in rows if not dropped(r, now)]
     for key in CACHE.keys() - USED:
         del CACHE[key]
     return now, rows, warnings
