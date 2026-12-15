@@ -2060,7 +2060,7 @@ def tui_screen(rows, warnings, now, view, width, height):
              + ([f"kind {view['kind']}"] if view['kind'] else [])
              + ([f"search '{clean(view['query'], 30)}'"] if view['query'] else []))
     right = '   '.join(flags + [time.strftime('%H:%M:%S', time.localtime(now))]) + ' '
-    top = [([(fit(' aitop', width - cell_width(right)) + right, 'title')], False, None)]
+    top = [([(fit(f' aitop v{__version__}', width - cell_width(right)) + right, 'title')], False, None)]
     # Every column is left aligned, and STATE starts over the state icon.
     header = '  ' + '  '.join(fit(label, w + 2 if name == 'state' else w, align)
                               for name, label, w, align in cols)

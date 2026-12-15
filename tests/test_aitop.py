@@ -1369,6 +1369,10 @@ class TuiTests(unittest.TestCase):
                 self.assertIn('shown', bar)
                 self.assertNotIn('…', bar)
 
+    def test_the_title_line_shows_the_version(self):
+        title = text(status.tui_screen(self.rows(), [], 2000, view(), 120, 24)[0])
+        self.assertTrue(title.startswith(f' aitop v{status.__version__} '))
+
     def test_left_and_right_scroll_the_whole_list(self):
         rows = self.rows()
         rows[0]['last_line'] = '[2/4] ' + '조회하는 중 ' * 20 + 'now ends'
