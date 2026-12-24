@@ -410,6 +410,37 @@ class ClaudeAgentTests(unittest.TestCase):
                 stream.write(self.notice('a1', 'killed', at=4996) + '\n')
             self.assertEqual(read()['state'], 'stopped')
 
+    def test_an_interrupted_agent_is_stopped_without_a_notice_until_it_resumes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            agents = root / 's1/subagents'
+            agents.mkdir(parents=True)
+            path = agents / 'agent-a1.jsonl'
+            path.write_text(json.dumps(self.use('Bash', description='lint')) + '\n' + json.dumps(
+                dict(type='user', timestamp=950, message=dict(content=[
+                    dict(type='text', text='[Request interrupted by user for tool use]')]))) + '\n')
+            os.utime(path, (1000, 1000))
+            read = lambda: status.ClaudeReader(root).agent(path, 'cwd', 5000, 's1')
+            row = read()
+            self.assertEqual((row['state'], row['last_line']), ('stopped', ''))
+            with path.open('a') as stream:
+                stream.write(json.dumps(dict(type='user', timestamp=960, message=dict(content='go on'))) + '\n')
+            os.utime(path, (1000, 1000))
+            self.assertEqual(read()['state'], 'unknown')
+
+    def test_a_parent_notice_outranks_the_interrupt_record(self):
+        for told, state in (('completed', 'finished'), ('failed', 'failed'), ('killed', 'stopped')):
+            with self.subTest(told=told), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                agents = root / 's1/subagents'
+                agents.mkdir(parents=True)
+                path = agents / 'agent-a1.jsonl'
+                path.write_text(json.dumps(dict(type='user', timestamp=940, message=dict(
+                    content=[dict(type='text', text='[Request interrupted by user]')]))) + '\n')
+                os.utime(path, (1000, 1000))
+                (root / 's1.jsonl').write_text(self.notice('a1', told) + '\n')
+                self.assertEqual(status.ClaudeReader(root).agent(path, 'cwd', 5000, 's1')['state'], state)
+
     def test_an_explicit_notice_outranks_a_completed_turn(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

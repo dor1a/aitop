@@ -1174,6 +1174,10 @@ class ClaudeReader:
                 path.stem.removeprefix('agent-'), (None, 0))
             if told in NOTICE_STATES and not (at and resumed_after(last, at)):
                 state, evidence = NOTICE_STATES[told], 'parent session task notification'
+        # An interrupted turn can leave its last record alone, with no mark in the metadata and
+        # no notice in the parent session. A resumed agent writes past it.
+        if state not in TERMINAL_STATES and interrupted(final):
+            state = 'stopped'
         prompt = ''
         for item in first:
             if item.get('type') == 'user':
