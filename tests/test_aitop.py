@@ -428,6 +428,30 @@ class ClaudeAgentTests(unittest.TestCase):
             os.utime(path, (1000, 1000))
             self.assertEqual(read()['state'], 'unknown')
 
+    def test_what_the_user_wrote_about_an_interrupt_is_no_interrupt(self):
+        for text, stopped in (('[Request interrupted by user]', True), ('[Request interrupted by user for tool use]', True),
+                              ('[Request interrupted, translate this]', False),
+                              ('[Request interrupted by user] go on', False)):
+            for content in (text, [dict(type='text', text=text)]):
+                with self.subTest(content=content):
+                    self.assertEqual(status.interrupted(dict(type='user', message=dict(content=content))), stopped)
+
+    def test_attachments_that_fill_the_tail_do_not_hide_the_last_message(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            agents = root / 's1/subagents'
+            agents.mkdir(parents=True)
+            path = agents / 'agent-a1.jsonl'
+            stop = json.dumps(dict(type='user', message=dict(content='[Request interrupted by user]'))) + '\n'
+            for size, count in ((530, 2), (530, 5), (1500, 1), (100, 0)):
+                extra = json.dumps(dict(type='attachment', attachment='x' * size)) + '\n'
+                path.write_text('{"type": "system"}\n' * 200 + stop + extra * count)
+                os.utime(path, (4990, 4990))
+                status.CACHE.clear()
+                with self.subTest(size=size, count=count), patch.object(status, 'READ_CAP', 1024), \
+                        patch.object(status, 'LONG_LINE_CAP', 2048):
+                    self.assertEqual(status.ClaudeReader(root).agent(path, 'cwd', 5000, 's1')['state'], 'stopped')
+
     def test_a_parent_notice_outranks_the_interrupt_record(self):
         for told, state in (('completed', 'finished'), ('failed', 'failed'), ('killed', 'stopped')):
             with self.subTest(told=told), tempfile.TemporaryDirectory() as directory:

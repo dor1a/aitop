@@ -124,22 +124,40 @@ def records(path, tail=False):
         return hit[1]
     try:
         with path.open('rb') as stream:
-            rows = tail_records(stream, stream.seek(0, 2)) if tail else parse(stream.read(READ_CAP))
+            rows = last_turn(stream, stream.seek(0, 2)) if tail else parse(stream.read(READ_CAP))
     except OSError:
         return []
     CACHE[key] = (stamp, rows)
     return rows
 
 
+def last_turn(stream, size):
+    """The tail of a transcript, read further back while it holds only what follows a Claude turn.
+
+    Attachments can fill the whole tail, and the state comes from the message before them. Codex
+    records carry a payload and need no more than the tail.
+    """
+    rows, start = tail_records(stream, size)
+    for _ in range(LONG_LINES):
+        if not start or not all(r.get('type') not in (None, 'user', 'assistant') and 'payload' not in r for r in rows):
+            break
+        more, start = tail_records(stream, start)
+        rows = more + rows
+    return rows
+
+
 def tail_records(stream, size):
-    """Records on the complete lines of the last READ_CAP bytes; long lines do not count."""
+    """Records on the complete lines of the last READ_CAP bytes before size, and where they start.
+
+    Long lines do not count.
+    """
     end, budget, rows = size, READ_CAP, []
     for left in range(LONG_LINES, -1, -1):
         start = max(0, end - budget)
         stream.seek(start)
         data = stream.read(end - start)
         if not start:
-            return parse(data) + rows
+            return parse(data) + rows, 0
         # The window starts inside a line; with no newline it is all one line still being written.
         cut = data.find(b'\n') + 1 or len(data)
         rows[:0] = parse(data[cut:])
@@ -152,7 +170,7 @@ def tail_records(stream, size):
         record = object_json(stream.read(start + cut - begin), short_strings)
         rows[:0] = [record] if record else []
         end = begin
-    return rows
+    return rows, start + cut
 
 
 def line_start(stream, at, limit):
@@ -655,7 +673,7 @@ NOTICE_MARK = b'<task-notification>'
 NOTICE = re.compile(r'<task-id>([^<]+)</task-id>.*?<status>([^<]+)</status>', re.S)
 NOTICE_STATES = {'killed': 'stopped', 'stopped': 'stopped', 'completed': 'finished', 'failed': 'failed'}
 # Stopping a session's turn or an agent leaves this user record in its transcript.
-INTERRUPTED = '[Request interrupted'
+INTERRUPTED = re.compile(r'\[Request interrupted by user(?: for tool use)?\]')
 
 
 def interrupted(record):
@@ -663,8 +681,7 @@ def interrupted(record):
     content = record.get('message', {}).get('content')
     if isinstance(content, list):
         content = content[0].get('text') if len(content) == 1 and isinstance(content[0], dict) else None
-    return (record.get('type') == 'user' and isinstance(content, str)
-            and content.startswith(INTERRUPTED) and content.find(']') == len(content) - 1)
+    return record.get('type') == 'user' and isinstance(content, str) and bool(INTERRUPTED.fullmatch(content))
 
 
 def resumed_after(records_, at):
@@ -680,7 +697,7 @@ def resumed_after(records_, at):
         content = record.get('message', {}).get('content')
         if isinstance(content, list):
             content = ' '.join(p.get('text', '') for p in content if isinstance(p, dict) and p.get('type') == 'text')
-        if not (isinstance(content, str) and content.startswith(INTERRUPTED)):
+        if not (isinstance(content, str) and INTERRUPTED.fullmatch(content)):
             return True
     return False
 
